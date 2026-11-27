@@ -71,7 +71,10 @@ jobs:
           tag="v${version}-${tree}"
           # Listing errors must fail rather than be mistaken for an empty repository.
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > tags.txt
-          latest=$(head -n 1 tags.txt)
+          latest=""
+          if [[ -s tags.txt ]]; then
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          fi
           if [[ -n "$latest" ]]; then
             gh release download "$latest" --repo "$GITHUB_REPOSITORY" --pattern source.json --output previous.json
             if [[ "$(jq -r .tree previous.json)" == "$tree" ]]; then
