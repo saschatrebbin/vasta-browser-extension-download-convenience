@@ -1,0 +1,120 @@
+name: Package Vasta browser extension
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: package-extension
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      EXT: extensions/browser
+    steps:
+      - name: Fetch upstream
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --filter=blob:none --sparse --single-branch --branch main https://github.com/ariedotme/vasta.git upstream
+          git -C upstream sparse-checkout set "$EXT"
+      - name: Validate and prepare package
+        run: |
+          set -euo pipefail
+          mkdir package dist
+          python3 - <<'PY'
+          import json, pathlib, re, shutil, subprocess
+          root = pathlib.Path("upstream/extensions/browser")
+          assert not any(p.is_symlink() for p in root.rglob("*")), "Symlinks are not supported"
+          m = json.loads((root / "manifest.json").read_text())
+          assert m["manifest_version"] == 3
+          assert isinstance(m["name"], str) and m["name"]
+          v = m["version"]
+          assert re.fullmatch(r"(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){0,3}", v)
+          assert all(int(n) <= 65535 for n in v.split(".")) and any(int(n) for n in v.split("."))
+          refs = list(m.get("icons", {}).values())
+          action = m.get("action", {})
+          icons = action.get("default_icon", {})
+          refs += [icons] if isinstance(icons, str) else list(icons.values())
+          refs += [action.get("default_popup"), m.get("options_page"), m.get("options_ui", {}).get("page"), m.get("background", {}).get("service_worker")]
+          for item in m.get("content_scripts", []):
+              refs += item.get("js", []) + item.get("css", [])
+          for ref in filter(None, refs):
+              p = (root / ref).resolve()
+              assert p.is_relative_to(root.resolve()) and p.is_file(), f"Invalid manifest reference: {ref}"
+          def git(*args):
+              return subprocess.check_output(["git", "-C", "upstream", *args], text=True).strip()
+          tree = git("rev-parse", "HEAD:extensions/browser")
+          commit = git("rev-parse", "HEAD")
+          # Compare tracked files and permission-related declarations, without executing upstream code.
+          files = {}
+          for entry in git("ls-tree", "-r", tree).splitlines():
+              info, path = entry.split("\t", 1)
+              mode, kind, sha = info.split()
+              assert kind == "blob" and mode in ("100644", "100755"), "Unsupported tree entry"
+              files[path] = sha
+          keys = ("permissions", "optional_permissions", "host_permissions", "optional_host_permissions", "content_scripts", "externally_connectable", "web_accessible_resources")
+          meta = dict(version=v, tree=tree, commit=commit, files=files, permissions={k:m.get(k, []) for k in keys})
+          pathlib.Path("dist/source.json").write_text(json.dumps(meta, indent=2, sort_keys=True)+"\n")
+          shutil.copytree(root, "package", dirs_exist_ok=True)
+          shutil.copyfile("upstream/LICENSE", "package/UPSTREAM-LICENSE.txt")
+          PY
+      - name: Compare with published release and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version dist/source.json)
+          tree=$(jq -r .tree dist/source.json)
+          tag="v${version}-${tree}"
+          # Listing errors must fail rather than be mistaken for an empty repository.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > tags.txt
+          latest=$(head -n 1 tags.txt)
+          if [[ -n "$latest" ]]; then
+            gh release download "$latest" --repo "$GITHUB_REPOSITORY" --pattern source.json --output previous.json
+            if [[ "$(jq -r .tree previous.json)" == "$tree" ]]; then
+              echo "Extension unchanged."
+              exit 0
+            fi
+          fi
+          if grep -Fxq "$tag" tags.txt; then
+            # Upstream reverted to an already packaged tree.
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --latest
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, pathlib
+          new = json.loads(pathlib.Path("dist/source.json").read_text())
+          oldpath = pathlib.Path("previous.json")
+          old = json.loads(oldpath.read_text()) if oldpath.exists() else None
+          lines = ["Unofficial convenience package; not reviewed or endorsed by upstream.", "",
+                   f"Manifest version: {new['version']}", f"Tree SHA: {new['tree']}",
+                   f"Source: https://github.com/ariedotme/vasta/tree/{new['commit']}/extensions/browser", "",
+                   "## Changed files"]
+          before = old["files"] if old else {}
+          after = new["files"]
+          for name in sorted(before.keys() | after.keys()):
+              if before.get(name) != after.get(name):
+                  status = "Added" if name not in before else "Removed" if name not in after else "Modified"
+                  lines.append(f"- {status}: {json.dumps(name)}")
+          lines += ["", "## Permission and exposure changes"]
+          if old:
+              lines.append(f"Compared with upstream commit {old['commit']}.")
+          else:
+              lines.append("Initial release; no previous baseline.")
+          changes = False
+          for key, value in new["permissions"].items():
+              previous = old["permissions"].get(key, []) if old else []
+              if old is None or previous != value:
+                  changes = True
+                  lines += [f"### {key}", "Before: " + json.dumps(previous), "After: " + json.dumps(value), ""]
+          if not changes:
+              lines.append("No changes to tracked declarations.")
+          lines += ["", "This is not a security audit. Review source before installation."]
+          pathlib.Path("notes.md").write_text("\n".join(lines)+"\n")
+          PY
+          (cd package && zip -q -r ../dist/vasta-browser-extension.zip .)
+          (cd dist && sha256sum vasta-browser-extension.zip > vasta-browser-extension.zip.sha256)
+          gh release create "$tag" dist/vasta-browser-extension.zip dist/vasta-browser-extension.zip.sha256 dist/source.json --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Vasta Browser Extension $version (${tree:0:8})" --notes-file notes.md --latest
